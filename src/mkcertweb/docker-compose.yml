@@ -1,0 +1,129 @@
+# ============================================================
+# mkcertWeb 5 (#877, wave102 draft, reconciled with the upstream
+# verification worker 2026-12-18 — see
+# hidden_files/scripts-wave102/upstream-877.md)
+# - Upstream image jeffcaldwellca/mkcertweb:5 (tag 5 == 5.0 ==
+#   5.0.1 == latest, same manifest, pushed 2026-11-10, NO DRIFT.
+#   Digest (verified 2026-12-18, upstream-877.md §1; scout value
+#   sha256:cf4a67fc417b... is the OCI index digest, NOT amd64):
+#   amd64 sha256:e1f03a304ebce0ebcc127f2ef7a48b2693aad945e0b061744d075304db00f945 (82,922,186 B)
+#   arm64 sha256:1bf3264b2f6fded3188e14456466e30a001cb301835ee99c53960aef2d646aeb (82,520,732 B)
+#   manifest sha256:cf4a67fc417ba1b7c33a848f463c8bc3564d4f3fc729f2210cfc1b9d3bf757ae
+# - Single container, Node.js 24 on Alpine, mkcert v1.4.4 bundled.
+#   EXPOSE 3000 (HTTP) / 3443 (HTTPS). 3443 is NOT published:
+#   this package serves plain HTTP on 3000 only
+#   (ENABLE_HTTPS=false), LAN-only (see .lang Security measures).
+# - No entrypoint script upstream; CMD is ["node", "server.js"]
+#   direct exec, no root-requiring step. The image already runs
+#   as USER nodejs (1001) by default; this package uses
+#   user: "1000:1000" per the TOS convention, with the four TOS
+#   volumes created 1000:1000-owned (upstream DOCKER.md documents
+#   running as another UID with bind mounts owned by that user).
+#   /app and /home/nodejs/.local stay 1001-owned (read-only use).
+#   mkcert -install (system trust store) fails without root; that
+#   is expected per upstream DOCKER.md and is NOT needed for CA
+#   generation/download in the UI.
+# - Data (VERIFIED, upstream DOCKER.md): four volumes —
+#   /app/certificates (issued/uploaded/archived/SCEP certs),
+#   /app/data (certificate notes, certificate-notes.json),
+#   /app/config (UI settings, settings.json),
+#   /home/nodejs/.local/share/mkcert (Root CA rootCA.pem /
+#   rootCA-key.pem; CAROOT is fixed here by the image).
+#   /app/ssl is written only when ENABLE_HTTPS=true (not used).
+# - Auth (VERIFIED, server.js L78-87): ENABLE_AUTH defaults to
+#   false. When enabled and AUTH_PASSWORD/AUTH_PASSWORD_HASH are
+#   unset, the app generates a random password and prints it IN
+#   PLAINTEXT TO THE LOG. This package NEVER takes that path: the
+#   wrapper below generates the password on first boot, saves it
+#   600 to /app/data/.mkcertweb-initial-password, hashes it with
+#   the image's own bcryptjs and exports AUTH_PASSWORD_HASH only
+#   (upstream recommends the hash over plaintext AUTH_PASSWORD).
+#   SESSION_SECRET is likewise generated once, saved 600, and
+#   exported, so sessions survive restarts. The plaintext password
+#   is never exported and never written to the log.
+#   COORDINATOR DECISION 1: switching to submission-time hash
+#   (verification worker's Option A) removes the wrapper; see
+#   the "Authentication design" section above.
+# - Healthcheck probe: wget IS bundled in the image (Dockerfile
+#   HEALTHCHECK uses the same command). GET /api/health needs no
+#   login and returns {"status":"ok",...} (src/routes/system.js).
+# - External comms (VERIFIED, source grep): NO update check,
+#   telemetry or analytics by default (the update-check feature
+#   does not exist). Outbound only via optional, default-off
+#   integrations: SMTP / ntfy / Webhook expiry alerts and OIDC
+#   discovery fetch (OIDC only when configured). None configured
+#   in this package. TRUST_PROXY=false (no reverse proxy here;
+#   the default trusts the whole private LAN).
+#   CERT_MONITORING_ENABLED=false and
+#   SCEP_ALLOW_OPEN_ENROLLMENT=false are set explicitly
+#   (both default off; open SCEP enrolment stays off).
+# - No secrets are set in environment as literals: the initial
+#   password and the session secret are generated at first boot
+#   and read from 600 files, never hard-coded here. TZ only as
+#   a literal.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: jeffcaldwellca/mkcertweb:5
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - ENABLE_HTTPS=false
+      - ENABLE_AUTH=true
+      - AUTH_USERNAME=admin
+      - TRUST_PROXY=false
+      - CERT_MONITORING_ENABLED=false
+      - SCEP_ALLOW_OPEN_ENROLLMENT=false
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/certificates:/app/certificates
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+      - /Volume1/DockerAppData/__APP_ID__/config:/app/config
+      - /Volume1/DockerAppData/__APP_ID__/ca:/home/nodejs/.local/share/mkcert
+    ports:
+      - "19480:3000"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # First boot only: generate the admin initial password and
+        # the session secret, save them 600 under /app/data. The
+        # plaintext password is NEVER exported and NEVER logged:
+        # it is hashed with the image's own bcryptjs and only
+        # AUTH_PASSWORD_HASH is exported (upstream recommends the
+        # hash over plaintext AUTH_PASSWORD, server.js L78-87).
+        # The stock start command is `node server.js` (image CMD);
+        # the wrapper execs it at the end, same as stock.
+        cd /app
+        PW_FILE=/app/data/.mkcertweb-initial-password
+        SECRET_FILE=/app/data/.mkcertweb-session-secret
+        mkdir -p "$(dirname "$PW_FILE")"
+        if [ ! -s "$PW_FILE" ]; then
+          HEX_PW=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          printf '%s' "$HEX_PW" > "$PW_FILE"
+          chmod 600 "$PW_FILE"
+          echo "mkcertweb: initial admin password generated and saved in /app/data/.mkcertweb-initial-password"
+        fi
+        if [ ! -s "$SECRET_FILE" ]; then
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
+          chmod 600 "$SECRET_FILE"
+          echo "mkcertweb: session secret generated and saved in /app/data/.mkcertweb-session-secret"
+        fi
+        export AUTH_PASSWORD_HASH=$(PW_FILE="$PW_FILE" node -e "console.log(require('bcryptjs').hashSync(require('fs').readFileSync(process.env.PW_FILE,'utf8'),12))")
+        export SESSION_SECRET=$(cat "$SECRET_FILE")
+        exec node server.js
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19480
+    protocol: http
